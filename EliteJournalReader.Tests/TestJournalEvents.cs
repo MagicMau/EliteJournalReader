@@ -1,8 +1,12 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using EliteJournalReader.Events;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Newtonsoft.Json.Linq;
 
 namespace EliteJournalReader.Tests
 {
@@ -12,6 +16,8 @@ namespace EliteJournalReader.Tests
     public class TestJournalEvents
     {
         private FakeJournalWatcher watcher;
+        private const string ShipyardRedeemJson = """{ "timestamp":"2026-10-11T21:00:14Z", "event":"ShipyardRedeem", "ShipType":"mediumtransport01", "ShipType_Localised":"Lynx Highliner", "BundleID":129043860, "MarketID":128035072 }""";
+        private const string ShipRedeemedJson = """{ "timestamp":"2026-10-11T21:00:15Z", "event":"ShipRedeemed", "ShipType":"mediumtransport01", "ShipType_Localised":"Lynx Highliner", "NewShipID":50 }""";
 
         [TestInitialize]
         public void Initialize()
@@ -25,6 +31,149 @@ namespace EliteJournalReader.Tests
         {
             watcher.StopWatching();
             watcher = null;
+        }
+
+        [TestMethod]
+        public void Test_ShipRedemptionEvents_MessageReceived()
+        {
+            string[] records = [ShipyardRedeemJson, ShipRedeemedJson];
+            var received = new List<MessageReceivedEventArgs>();
+            var typed = new List<JournalEventArgs>();
+            EventHandler<MessageReceivedEventArgs> messageHandler = (_, args) => received.Add(args);
+            EventHandler<ShipyardRedeemEvent.ShipyardRedeemEventArgs> redeemHandler = (_, args) => typed.Add(args);
+            EventHandler<ShipRedeemedEvent.ShipRedeemedEventArgs> redeemedHandler = (_, args) => typed.Add(args);
+            watcher.MessageReceived += messageHandler;
+            watcher.GetEvent<ShipyardRedeemEvent>().Fired += redeemHandler;
+            watcher.GetEvent<ShipRedeemedEvent>().Fired += redeemedHandler;
+            try
+            {
+                foreach (string record in records)
+                    watcher.FireFakeEvent(record);
+
+                Assert.HasCount(2, received);
+                Assert.HasCount(2, typed);
+                Assert.AreEqual("ShipyardRedeem", received[0].EventType);
+                Assert.AreEqual("ShipRedeemed", received[1].EventType);
+                for (int i = 0; i < records.Length; i++)
+                {
+                    Assert.AreSame(typed[i], received[i].EventArgs);
+                    Assert.AreEqual(records[i], received[i].Json);
+                    Assert.AreEqual(DateTimeKind.Utc, received[i].Timestamp.Kind);
+                    Assert.AreEqual(new DateTime(2026, 10, 11, 21, 0, 14 + i, DateTimeKind.Utc), received[i].Timestamp);
+                    Assert.IsTrue(JToken.DeepEquals(JObject.Parse(records[i]), received[i].EventArgs.OriginalEvent));
+                    Assert.IsTrue(JToken.DeepEquals(JObject.Parse(records[i]), received[i].JToken));
+                }
+                AssertShipyardRedeem(Assert.IsInstanceOfType<ShipyardRedeemEvent.ShipyardRedeemEventArgs>(typed[0]), 129043860, 128035072, "Lynx Highliner");
+                AssertShipRedeemed(Assert.IsInstanceOfType<ShipRedeemedEvent.ShipRedeemedEventArgs>(typed[1]), 50, "Lynx Highliner");
+            }
+            finally
+            {
+                watcher.MessageReceived -= messageHandler;
+                watcher.GetEvent<ShipyardRedeemEvent>().Fired -= redeemHandler;
+                watcher.GetEvent<ShipRedeemedEvent>().Fired -= redeemedHandler;
+            }
+        }
+
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public void Test_ShipyardRedeemEvent(bool largeIdsWithoutLocalisation)
+        {
+            var json = JObject.Parse(ShipyardRedeemJson);
+            long bundleId = largeIdsWithoutLocalisation ? 4294967296 : 129043860;
+            long marketId = largeIdsWithoutLocalisation ? 4294967297 : 128035072;
+            json["BundleID"] = bundleId;
+            json["MarketID"] = marketId;
+            if (largeIdsWithoutLocalisation)
+                json.Remove("ShipType_Localised");
+
+            var args = Assert.IsInstanceOfType<ShipyardRedeemEvent.ShipyardRedeemEventArgs>(
+                watcher.FireFakeEventAndReturn(json.ToString()));
+            AssertShipyardRedeem(args, bundleId, marketId, largeIdsWithoutLocalisation ? null : "Lynx Highliner");
+            Assert.AreEqual(new DateTime(2026, 10, 11, 21, 0, 14, DateTimeKind.Utc), args.Timestamp);
+            Assert.AreEqual(DateTimeKind.Utc, args.Timestamp.Kind);
+            Assert.IsTrue(JToken.DeepEquals(json, args.OriginalEvent));
+        }
+
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public void Test_ShipRedeemedEvent(bool largeIdWithoutLocalisation)
+        {
+            var json = JObject.Parse(ShipRedeemedJson);
+            long shipId = largeIdWithoutLocalisation ? 4294967296 : 50;
+            json["NewShipID"] = shipId;
+            if (largeIdWithoutLocalisation)
+                json.Remove("ShipType_Localised");
+
+            var args = Assert.IsInstanceOfType<ShipRedeemedEvent.ShipRedeemedEventArgs>(
+                watcher.FireFakeEventAndReturn(json.ToString()));
+            AssertShipRedeemed(args, shipId, largeIdWithoutLocalisation ? null : "Lynx Highliner");
+            Assert.AreEqual(new DateTime(2026, 10, 11, 21, 0, 15, DateTimeKind.Utc), args.Timestamp);
+            Assert.AreEqual(DateTimeKind.Utc, args.Timestamp.Kind);
+            Assert.IsTrue(JToken.DeepEquals(json, args.OriginalEvent));
+        }
+
+        private static void AssertShipyardRedeem(ShipyardRedeemEvent.ShipyardRedeemEventArgs args, long bundleId, long marketId, string localised)
+        {
+            Assert.AreEqual("mediumtransport01", args.ShipType);
+            Assert.AreEqual(localised, args.ShipType_Localised);
+            Assert.AreEqual(bundleId, args.BundleID);
+            Assert.AreEqual(marketId, args.MarketID);
+        }
+
+        private static void AssertShipRedeemed(ShipRedeemedEvent.ShipRedeemedEventArgs args, long shipId, string localised)
+        {
+            Assert.AreEqual("mediumtransport01", args.ShipType);
+            Assert.AreEqual(localised, args.ShipType_Localised);
+            Assert.AreEqual(shipId, args.NewShipID);
+        }
+
+        [TestMethod]
+        public void Test_ShipRedemptionEvents_WarningsAndSwapOrdering()
+        {
+            using var output = new StringWriter();
+            using var listener = new TextWriterTraceListener(output);
+            var received = new List<string>();
+            int swaps = 0;
+            int purchases = 0;
+            EventHandler<MessageReceivedEventArgs> messageHandler = (_, args) => received.Add(args.EventType);
+            EventHandler<ShipyardSwapEvent.ShipyardSwapEventArgs> swapHandler = (_, _) => swaps++;
+            EventHandler<ShipyardBuyEvent.ShipyardBuyEventArgs> buyHandler = (_, _) => purchases++;
+            EventHandler<ShipyardNewEvent.ShipyardNewEventArgs> newHandler = (_, _) => purchases++;
+            watcher.MessageReceived += messageHandler;
+            watcher.GetEvent<ShipyardSwapEvent>().Fired += swapHandler;
+            watcher.GetEvent<ShipyardBuyEvent>().Fired += buyHandler;
+            watcher.GetEvent<ShipyardNewEvent>().Fired += newHandler;
+            Trace.Listeners.Add(listener);
+            try
+            {
+                watcher.FireFakeEvent(ShipyardRedeemJson);
+                watcher.FireFakeEvent(ShipRedeemedJson);
+                Assert.AreEqual(0, swaps);
+                Assert.AreEqual(0, purchases);
+                watcher.FireFakeEvent("""{ "timestamp":"2026-10-11T21:00:27Z", "event":"ShipyardSwap", "ShipType":"mediumtransport01", "ShipType_Localised":"Lynx Highliner", "ShipID":50, "StoreOldShip":"Krait_MkII", "StoreShipID":6, "MarketID":128035072 }""");
+                Assert.AreEqual(1, swaps);
+                Assert.AreEqual(0, purchases);
+                CollectionAssert.AreEqual(new[] { "ShipyardRedeem", "ShipRedeemed", "ShipyardSwap" }, received);
+                Trace.Flush();
+                Assert.IsFalse(output.ToString().Contains("No event handler registered", StringComparison.Ordinal));
+
+                const string unknownJson = """{ "timestamp":"2026-10-11T21:00:28Z", "event":"UnknownRedemptionRegressionFixture" }""";
+                Assert.IsNull(watcher.FireFakeEventAndReturn(unknownJson));
+                watcher.FireFakeEvent(unknownJson);
+                Assert.HasCount(3, received);
+                Trace.Flush();
+                Assert.IsTrue(output.ToString().Contains("No event handler registered for journal event of type: UnknownRedemptionRegressionFixture", StringComparison.Ordinal));
+            }
+            finally
+            {
+                Trace.Listeners.Remove(listener);
+                watcher.MessageReceived -= messageHandler;
+                watcher.GetEvent<ShipyardSwapEvent>().Fired -= swapHandler;
+                watcher.GetEvent<ShipyardBuyEvent>().Fired -= buyHandler;
+                watcher.GetEvent<ShipyardNewEvent>().Fired -= newHandler;
+            }
         }
 
         [TestMethod]
